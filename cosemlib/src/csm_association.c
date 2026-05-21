@@ -188,6 +188,11 @@ static csm_acse_code acse_oid_decoder(csm_asso_state *state, csm_ber *ber, csm_a
                     ret = CSM_ACSE_OK;
                     CSM_LOG("[ACSE] High level 6 (SHA256) authentication");
                     break;
+                case CSM_AUTH_HIGH_LEVEL_ECDSA:
+                    state->auth_level = CSM_AUTH_HIGH_LEVEL_ECDSA;
+                    ret = CSM_ACSE_OK;
+                    CSM_LOG("[ACSE] High level 7 (ECDSA) authentication");
+                    break;
                 default:
                     CSM_LOG("[ACSE] Authentication level not supported");
                     break;
@@ -454,6 +459,13 @@ static csm_acse_code acse_system_title_decoder(csm_ber *ber, csm_array *array, u
                 }
             }
         }
+        else
+        {
+            /* HLS_ECDSA: AP-Title may contain server certificate DER — skip it */
+            CSM_LOG("[ACSE] AP-Title is cert (%d bytes), skipping", ber->length.length);
+            (void) csm_array_reader_jump(array, ber->length.length);
+            ret = CSM_ACSE_OK;
+        }
 
         if (ret == CSM_ACSE_ERR)
         {
@@ -599,6 +611,8 @@ static const csm_asso_dec aare_decoder_chain[] =
 
     // Additional fields specific when ciphered authentication is required
     {CSM_ASSO_RESP_AP_TITLE,            ACSE_SEC,       acse_server_system_title_decoder},
+    // HLS_ECDSA: server certificate (tag 0xa5) follows system title — optionally skip
+    {CSM_ASSO_CALLED_AE_INVOC_ID,       ACSE_OPT,       acse_skip_decoder},
     {CSM_ASSO_RESPONDER_ACSE_REQ,       ACSE_SEC,       acse_requirements_decoder},
     {CSM_ASSO_RESP_MECHANISM_NAME,      ACSE_SEC,       acse_oid_decoder},
     {CSM_ASSO_RESP_AUTH_VALUE,          ACSE_SEC,       acse_server_auth_value_decoder},
@@ -976,10 +990,59 @@ static const csm_asso_enc aare_encoder_chain[] =
 #define CSM_ACSE_AARE_ENCODER_CHAIN_SIZE   (sizeof(aare_encoder_chain)/sizeof(aare_encoder_chain[0]))
 
 
+/* ── CALLING_AE_QUALIFIER encoder: 클라이언트 인증서 전송 ─── */
+extern uint8_t *csm_hls_get_ecdsa_cert(void);
+extern int csm_hls_get_ecdsa_cert_len(void);
+
+static csm_acse_code acse_calling_ae_qualifier_encoder(csm_asso_state *state,
+                                                        csm_ber *ber,
+                                                        csm_array *array)
+{
+    (void)state; (void)ber;
+
+    const uint8_t *cert = csm_hls_get_ecdsa_cert();
+    int cert_len = csm_hls_get_ecdsa_cert_len();
+    if (!cert || cert_len <= 0) return CSM_ACSE_ERR;
+
+    uint32_t inner_len = (uint32_t)cert_len + 4U; /* AXDR tag(1) + BER len(3) + cert */
+
+    /* write BER length of inner content */
+    int valid;
+    if (inner_len < 128U) {
+        valid = csm_array_write_u8(array, (uint8_t)inner_len);
+    } else if (inner_len < 256U) {
+        valid  = csm_array_write_u8(array, 0x81U);
+        valid = valid && csm_array_write_u8(array, (uint8_t)inner_len);
+    } else {
+        valid  = csm_array_write_u8(array, 0x82U);
+        valid = valid && csm_array_write_u8(array, (uint8_t)((inner_len >> 8U) & 0xFFU));
+        valid = valid && csm_array_write_u8(array, (uint8_t)(inner_len & 0xFFU));
+    }
+
+    /* AXDR BIT_STRING tag */
+    valid = valid && csm_array_write_u8(array, 0x04U);
+
+    /* BER length of cert */
+    if ((uint32_t)cert_len < 128U) {
+        valid = valid && csm_array_write_u8(array, (uint8_t)cert_len);
+    } else if ((uint32_t)cert_len < 256U) {
+        valid = valid && csm_array_write_u8(array, 0x81U);
+        valid = valid && csm_array_write_u8(array, (uint8_t)cert_len);
+    } else {
+        valid = valid && csm_array_write_u8(array, 0x82U);
+        valid = valid && csm_array_write_u8(array, (uint8_t)(((uint32_t)cert_len >> 8U) & 0xFFU));
+        valid = valid && csm_array_write_u8(array, (uint8_t)((uint32_t)cert_len & 0xFFU));
+    }
+
+    valid = valid && csm_array_write_buff(array, cert, (uint32_t)cert_len);
+    return valid ? CSM_ACSE_OK : CSM_ACSE_ERR;
+}
+
 static const csm_asso_enc aarq_encoder_chain[] =
 {
     {CSM_ASSO_APP_CONTEXT_NAME,         ACSE_ALWAYS,    acse_app_context_encoder},
     {CSM_BER_TYPE_OBJECT_IDENTIFIER,    ACSE_ALWAYS,    acse_oid_context_encoder},
+    {CSM_ASSO_CALLING_AE_QUALIFIER,     ACSE_SEC,       acse_calling_ae_qualifier_encoder},
     {CSM_ASSO_SENDER_ACSE_REQU,         ACSE_SEC,       acse_requirements_encoder},
     {CSM_ASSO_REQ_MECHANISM_NAME,       ACSE_SEC,       acse_oid_mechanism_encoder},
     {CSM_ASSO_CALLING_AUTH_VALUE,       ACSE_SEC,       acse_aarq_auth_value_encoder},
@@ -1113,8 +1176,10 @@ int csm_asso_decoder(csm_asso_state *state, csm_array *array, uint8_t tag)
                         CSM_LOG("Optional field not found");
                         eat_bytes = FALSE;
                     }
-                    else if ((state->auth_level < CSM_AUTH_LOWEST_LEVEL) && (codec[decoder_index].context == ACSE_SEC))
+                    else if ((codec[decoder_index].context == ACSE_SEC) && (state->auth_level == CSM_AUTH_LOWEST_LEVEL))
                     {
+                        /* LOWEST_LEVEL: SEC fields absent in AARE — reuse current BER for next entry */
+                        eat_bytes = FALSE;
                         continue;
                     }
                     else
@@ -1144,9 +1209,10 @@ int csm_asso_encoder(csm_asso_state *state, csm_array *array, uint8_t tag)
 
     if (csm_array_write_u8(array, tag))
     {
-        // Write dummy size, it will be updated later
-        // Since the AARE is never bigger than 127, the length encoding can one-byte size
-        if (csm_array_write_u8(array, 0U))
+        // Write dummy 3-byte BER length placeholder (updated after encoding)
+        if (csm_array_write_u8(array, 0x82U) &&
+            csm_array_write_u8(array, 0U) &&
+            csm_array_write_u8(array, 0U))
         {
             const csm_asso_enc *codec = &aare_encoder_chain[0];
             uint32_t size = CSM_ACSE_AARE_ENCODER_CHAIN_SIZE;
@@ -1185,8 +1251,13 @@ int csm_asso_encoder(csm_asso_state *state, csm_array *array, uint8_t tag)
             if (i >= size)
             {
                 ret = TRUE;
-                // Update the size
-                csm_array_set(array, 1U, array->wr_index - 2U); // skip the BER header (tag+length = 2 bytes)
+                // Update the 3-byte BER length (tag=1 byte + length=3 bytes = 4 bytes header)
+                {
+                    uint32_t len = array->wr_index - 4U;
+                    csm_array_set(array, 1U, 0x82U);
+                    csm_array_set(array, 2U, (uint8_t)((len >> 8U) & 0xFFU));
+                    csm_array_set(array, 3U, (uint8_t)(len & 0xFFU));
+                }
             }
             else
             {

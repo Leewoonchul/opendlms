@@ -64,7 +64,8 @@ enum csm_auth_level
     CSM_AUTH_HIGH_LEVEL_MD5     = 3U,
     CSM_AUTH_HIGH_LEVEL_SHA1    = 4U,
     CSM_AUTH_HIGH_LEVEL_GMAC    = 5U,
-    CSM_AUTH_HIGH_LEVEL_SHA256  = 6U
+    CSM_AUTH_HIGH_LEVEL_SHA256  = 6U,
+    CSM_AUTH_HIGH_LEVEL_ECDSA   = 7U
 };
 
 typedef enum
