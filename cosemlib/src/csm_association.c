@@ -1176,9 +1176,12 @@ int csm_asso_decoder(csm_asso_state *state, csm_array *array, uint8_t tag)
                         CSM_LOG("Optional field not found");
                         eat_bytes = FALSE;
                     }
-                    else if ((codec[decoder_index].context == ACSE_SEC) && (state->auth_level == CSM_AUTH_LOWEST_LEVEL))
+                    else if ((codec[decoder_index].context == ACSE_SEC) && (state->auth_level <= CSM_AUTH_LOW_LEVEL))
                     {
-                        /* LOWEST_LEVEL: SEC fields absent in AARE — reuse current BER for next entry */
+                        /* LOWEST/LLS(LOW_LEVEL): the ciphered-auth SEC fields
+                         * (server system-title, responder ACSE req, mechanism,
+                         * responding-auth-value) are absent in the AARE — they are
+                         * HLS-only. Skip and reuse current BER for next entry. */
                         eat_bytes = FALSE;
                         continue;
                     }
@@ -1228,8 +1231,18 @@ int csm_asso_encoder(csm_asso_state *state, csm_array *array, uint8_t tag)
                 // Don't encode optional data
                 if ((codec[i].insert_func != NULL) && (codec[i].context != ACSE_SKIP))
                 {
-                    // Don't encode some fields when no security is required
-                    if ((state->auth_level <= CSM_AUTH_LOW_LEVEL) && (codec[i].context == ACSE_SEC))
+                    // Don't encode security fields ONLY for LOWEST(no-auth).
+                    // LLS(LOW_LEVEL) needs mechanism name + calling-authentication-value.
+                    // (patched: was '<=' which wrongly skipped auth for LLS)
+                    if ((state->auth_level < CSM_AUTH_LOW_LEVEL) && (codec[i].context == ACSE_SEC))
+                    {
+                        continue;
+                    }
+                    /* CALLING_AE_QUALIFIER carries the ECDSA client certificate —
+                     * only for ECDSA. LLS/HLS-non-ECDSA must not emit it (no cert
+                     * → encoder would fail and break the whole AARQ). */
+                    else if ((codec[i].tag == CSM_ASSO_CALLING_AE_QUALIFIER) &&
+                             (state->auth_level != CSM_AUTH_HIGH_LEVEL_ECDSA))
                     {
                         continue;
                     }
@@ -1251,12 +1264,23 @@ int csm_asso_encoder(csm_asso_state *state, csm_array *array, uint8_t tag)
             if (i >= size)
             {
                 ret = TRUE;
-                // Update the 3-byte BER length (tag=1 byte + length=3 bytes = 4 bytes header)
+                // Update the BER length. Use minimal (short) form when < 128,
+                // since strict DLMS meters reject non-minimal long-form encoding.
                 {
                     uint32_t len = array->wr_index - 4U;
-                    csm_array_set(array, 1U, 0x82U);
-                    csm_array_set(array, 2U, (uint8_t)((len >> 8U) & 0xFFU));
-                    csm_array_set(array, 3U, (uint8_t)(len & 0xFFU));
+                    if (len < 0x80U)
+                    {
+                        /* short-form: tag@0 len@1 content@2 (shift content left 2) */
+                        memmove(&array->buff[2], &array->buff[4], len);
+                        array->buff[1] = (uint8_t)len;
+                        array->wr_index -= 2U;
+                    }
+                    else
+                    {
+                        csm_array_set(array, 1U, 0x82U);
+                        csm_array_set(array, 2U, (uint8_t)((len >> 8U) & 0xFFU));
+                        csm_array_set(array, 3U, (uint8_t)(len & 0xFFU));
+                    }
                 }
             }
             else
