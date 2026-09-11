@@ -642,8 +642,44 @@ int svc_result_decoder(csm_response *response, csm_array *array)
         }
 
     }
+    else if (response->service == SVC_GET)
+    {
+        /* PATCH: Get-Response-Normal ::= { invoke-id, Get-Data-Result }
+         * Get-Data-Result is a CHOICE: 0 = data (payload follows),
+         *                              1 = data-access-result (reason byte follows).
+         * The original code used the CHOICE tag itself as the access result, so it
+         * happened to be right for success (0 == success) but reported every error
+         * as 1 (hardware-fault) and never read the real reason. */
+        if (result == 0U)
+        {
+            response->has_data      = TRUE;
+            response->access_result = CSM_ACCESS_RESULT_SUCCESS;
+            CSM_LOG("[SVC] Found data");
+        }
+        else if (result == 1U)
+        {
+            uint8_t reason = 0U;
+            valid = valid && csm_array_read_u8(array, &reason);
+            if (valid && svc_is_valid_data_access_result(reason))
+            {
+                response->access_result = (csm_data_access_result)reason;
+                CSM_LOG("[SVC] Decoded access result");
+            }
+            else
+            {
+                response->access_result = CSM_ACCESS_RESULT_NOT_SET;
+                valid = FALSE;
+            }
+        }
+        else
+        {
+            CSM_ERR("[SVC] Bad Get-Data-Result choice");
+            valid = FALSE;
+        }
+    }
     else
     {
+        /* SET-Response-Normal ::= { invoke-id, Data-Access-Result } — no CHOICE tag */
         valid = valid && svc_is_valid_data_access_result(result);
         if (valid)
         {
