@@ -104,7 +104,7 @@ uint16_t pppfcs16(uint16_t fcs, const uint8_t* cp, uint32_t len)
 
 // MASKS
 #define HDLC_FORMAT_TYPE	(0xA0)
-#define HDLC_LEN_HI         (0x03)
+#define HDLC_LEN_HI         (0x07)
 
 // BITS
 #define HDLC_SEGMENTATION_BIT	(3)
@@ -112,8 +112,8 @@ uint16_t pppfcs16(uint16_t fcs, const uint8_t* cp, uint32_t len)
 
 static uint16_t hdlc_get_len(const uint8_t *buf)
 {
-	uint16_t len = (buf[0] & HDLC_LEN_HI) << 11;
-	return (len + buf[1]);
+	uint16_t len = (uint16_t)((buf[0] & HDLC_LEN_HI) << 8);
+	return (uint16_t)(len + buf[1]);
 }
 
 /*

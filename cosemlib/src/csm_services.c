@@ -602,7 +602,14 @@ int svc_result_decoder(csm_response *response, csm_array *array)
             CSM_LOG("[SVC] Decoded service result");
 
             // Any Additional information for the GET part?
-            valid = valid && csm_array_read_u8(array, &result);
+            if (valid && (csm_array_unread(array) == 0U))
+            {
+                result = 0U;
+            }
+            else
+            {
+                valid = valid && csm_array_read_u8(array, &result);
+            }
             if (valid)
             {
                 if (result == 1U)
@@ -617,6 +624,7 @@ int svc_result_decoder(csm_response *response, csm_array *array)
 
                         if (result == 1U)
                         {
+                            valid = valid && csm_array_read_u8(array, &result);
                             response->access_result = (csm_data_access_result)result;
                             CSM_LOG("[SVC] Decoded access result");
                         }
